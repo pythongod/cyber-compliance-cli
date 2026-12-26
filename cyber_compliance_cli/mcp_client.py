@@ -1,13 +1,19 @@
 from __future__ import annotations
 
 import json
+import os
+import shlex
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 import anyio
 
+from .data.framework_catalog import FRAMEWORK_CATALOG, list_controls
+from .safe_io import atomic_write_text
+
 SUPPORTED_FRAMEWORKS = ["nist_csf", "iso27001", "soc2", "cis_v8"]
 VALID_STATUSES = {"implemented", "partial", "missing"}
+VALID_TRANSPORTS = {"python", "stdio"}
 
 ERROR_HINTS = {
     "INVALID_FRAMEWORK": "Use one of: nist_csf, iso27001, soc2, cis_v8.",
@@ -24,6 +30,34 @@ ERROR_HINTS = {
 
 class MCPUnavailableError(RuntimeError):
     pass
+
+
+class AssessmentLoadError(ValueError):
+    """Raised when an assessment file exists but cannot be loaded safely."""
+
+
+def parse_server_command(server_command: str) -> Tuple[str, List[str]]:
+    """Parse --server-command into executable + argv without invoking a shell.
+
+    Supports values like ``cyber-compliance-mcp`` or ``python -m cyber_compliance_mcp``.
+    """
+    if not isinstance(server_command, str) or not server_command.strip():
+        raise MCPUnavailableError("server_command must be a non-empty string")
+    if "\x00" in server_command:
+        raise MCPUnavailableError("server_command contains NUL bytes")
+
+    try:
+        parts = shlex.split(server_command, posix=(os.name == "posix"))
+    except ValueError as exc:
+        raise MCPUnavailableError(f"Invalid server_command: {exc}") from exc
+
+    if not parts:
+        raise MCPUnavailableError("server_command must include an executable")
+
+    command, *args = parts
+    if not command or "\x00" in command or any("\x00" in arg for arg in args):
+        raise MCPUnavailableError("Invalid server_command executable/args")
+    return command, args
 
 
 def _unwrap_result(result: Dict[str, Any], context: str) -> Dict[str, Any]:
@@ -53,6 +87,63 @@ def _unwrap_result(result: Dict[str, Any], context: str) -> Dict[str, Any]:
         raise MCPUnavailableError(f"{context} failed [{code}]: {message}{suffix}")
 
     return result
+
+
+def _local_calculate_risk_score(controls: List[dict]) -> dict:
+    implemented = partial = missing = 0
+    for item in controls:
+        status = str(item.get("status", "missing")).lower().strip()
+        if status == "implemented":
+            implemented += 1
+        elif status == "partial":
+            partial += 1
+        else:
+            missing += 1
+
+    total = implemented + partial + missing
+    if total == 0:
+        risk_score = 0.0
+        risk_level = "low"
+    else:
+        risk_score = ((partial * 5) + (missing * 10)) / (total * 10) * 100
+        if risk_score < 25:
+            risk_level = "low"
+        elif risk_score < 50:
+            risk_level = "medium"
+        elif risk_score < 75:
+            risk_level = "high"
+        else:
+            risk_level = "critical"
+
+    return {
+        "risk_score": round(risk_score, 2),
+        "risk_level": risk_level,
+        "implemented": implemented,
+        "partial": partial,
+        "missing": missing,
+        "controls_total": total,
+    }
+
+
+def _local_generate_checklist(framework: str, org_type: str = "saas") -> dict:
+    fw = framework.lower().strip()
+    controls = list_controls(fw)
+    checklist = [
+        {"control": f"{row['id']} {row['title']}", "status": "not_started"}
+        for row in controls
+    ]
+    return {"framework": fw, "org_type": org_type, "checklist": checklist}
+
+
+def _local_recommend_next_actions(framework: str, gaps: List[str]) -> dict:
+    actions = [f"Remediate gap: {gap}" for gap in gaps[:4]]
+    if not actions:
+        actions = [f"Maintain {framework} controls and reassess periodically"]
+    return {"recommended_actions": actions}
+
+
+def _local_toolset():
+    return _local_calculate_risk_score, _local_generate_checklist, _local_recommend_next_actions
 
 
 def _import_mcp_tools():
@@ -92,7 +183,8 @@ async def _call_tool_stdio(server_command: str, tool_name: str, arguments: Dict[
     from mcp import ClientSession
     from mcp.client.stdio import StdioServerParameters, stdio_client
 
-    server = StdioServerParameters(command=server_command, args=[])
+    command, args = parse_server_command(server_command)
+    server = StdioServerParameters(command=command, args=args)
     async with stdio_client(server) as (read_stream, write_stream):
         async with ClientSession(read_stream, write_stream) as session:
             await session.initialize()
@@ -107,13 +199,22 @@ async def _call_tool_stdio(server_command: str, tool_name: str, arguments: Dict[
                 return {}
 
             text = content[0].get("text", "{}")
-            parsed = json.loads(text)
+            try:
+                parsed = json.loads(text)
+            except json.JSONDecodeError as exc:
+                raise MCPUnavailableError(f"{tool_name} returned invalid JSON: {exc}") from exc
+            if not isinstance(parsed, dict):
+                raise MCPUnavailableError(f"{tool_name} returned non-object JSON")
             return _unwrap_result(parsed, tool_name)
 
 
 def _toolset(transport: str = "python", server_command: str = "cyber-compliance-mcp"):
     if transport == "python":
-        calculate_risk_score, generate_checklist, recommend_next_actions = _import_mcp_tools()
+        try:
+            calculate_risk_score, generate_checklist, recommend_next_actions = _import_mcp_tools()
+        except MCPUnavailableError:
+            # Offline / CI-friendly fallback when the MCP package is not installed.
+            return _local_toolset()
 
         def _calc(controls: List[dict]) -> dict:
             return _unwrap_result(calculate_risk_score(controls), "calculate_risk_score")
@@ -128,6 +229,9 @@ def _toolset(transport: str = "python", server_command: str = "cyber-compliance-
 
     if transport != "stdio":
         raise MCPUnavailableError(f"Unsupported transport: {transport}")
+
+    # Validate command shape early so callers get a clear error before anyio.run.
+    parse_server_command(server_command)
 
     def _calculate_risk_score(controls: List[dict]) -> dict:
         return anyio.run(_call_tool_stdio, server_command, "calculate_risk_score", {"controls": controls})
@@ -149,25 +253,33 @@ def load_assessment(path: str | Path | None) -> Dict[str, Any]:
     if not p.exists():
         return {"frameworks": {}}
 
-    with p.open("r", encoding="utf-8") as f:
-        data = json.load(f)
+    try:
+        with p.open("r", encoding="utf-8") as f:
+            data = json.load(f)
+    except json.JSONDecodeError as exc:
+        raise AssessmentLoadError(f"Invalid JSON in assessment file {p}: {exc}") from exc
+    except OSError as exc:
+        raise AssessmentLoadError(f"Could not read assessment file {p}: {exc}") from exc
 
     if not isinstance(data, dict):
-        return {"frameworks": {}}
+        raise AssessmentLoadError(f"Assessment root must be a JSON object: {p}")
 
     data.setdefault("frameworks", {})
+    if not isinstance(data["frameworks"], dict):
+        raise AssessmentLoadError(f"Assessment 'frameworks' must be an object: {p}")
     return data
 
 
 def save_assessment(path: str | Path, assessment: Dict[str, Any]) -> None:
-    p = Path(path)
-    p.write_text(json.dumps(assessment, indent=2), encoding="utf-8")
+    atomic_write_text(path, json.dumps(assessment, indent=2) + "\n")
 
 
 def set_control_status(assessment: Dict[str, Any], framework: str, control: str, status: str) -> None:
     normalized = status.lower().strip()
     if normalized not in VALID_STATUSES:
-        normalized = "missing"
+        raise ValueError(
+            f"Invalid status '{status}' (allowed: {', '.join(sorted(VALID_STATUSES))})"
+        )
 
     frameworks = assessment.setdefault("frameworks", {})
     fw_data = frameworks.setdefault(framework, {})
@@ -285,7 +397,11 @@ def get_requirements(
             sys.path.insert(0, str(sibling))
             from cyber_compliance_mcp.requirements import get_requirements as req_tool  # type: ignore
         else:
-            raise MCPUnavailableError("MCP requirements tool unavailable")
+            # Local catalog fallback
+            rows = list_controls(fw, query=query or None)
+            if fw not in FRAMEWORK_CATALOG and not rows:
+                raise MCPUnavailableError("MCP requirements tool unavailable")
+            return {"framework": fw, "query": query, "requirements": rows}
 
     return _unwrap_result(req_tool(fw, query), "get_requirements")
 
@@ -308,7 +424,9 @@ def list_requirement_frameworks(
             sys.path.insert(0, str(sibling))
             from cyber_compliance_mcp.requirements import list_requirement_frameworks as list_tool  # type: ignore
         else:
-            raise MCPUnavailableError("MCP requirements list tool unavailable")
+            from .data.framework_catalog import list_frameworks
+
+            return list_frameworks()
 
     out = _unwrap_result(list_tool(), "list_requirement_frameworks")
     return out.get("frameworks", [])
