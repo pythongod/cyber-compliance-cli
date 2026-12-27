@@ -9,11 +9,12 @@ from rich.table import Table
 
 from .editor import AssessmentEditorApp
 from .assessment_schema import validate_assessment
-from .diffing import compare_assessments
+from .diffing import DiffInputError, compare_assessments
 from .io_csv import CsvImportError, export_assessment_csv, import_assessment_csv
 from .reporting import write_markdown_report, write_pdf_report
 from .mcp_client import (
     AssessmentLoadError,
+    InvalidFrameworkError,
     MCPUnavailableError,
     VALID_TRANSPORTS,
     get_requirements,
@@ -120,6 +121,9 @@ def checklist(
             transport=transport,
             server_command=server_command,
         )
+    except InvalidFrameworkError as exc:
+        console.print(f"[red]Unsupported framework:[/red] {exc}")
+        raise typer.Exit(code=1) from None
     except (MCPUnavailableError, AssessmentLoadError) as exc:
         console.print(f"[red]Unable to build checklist:[/red] {exc}")
         raise typer.Exit(code=2)
@@ -283,7 +287,11 @@ def diff_cmd(
         console.print("[red]Both assessment files must contain a JSON object[/red]")
         raise typer.Exit(code=1)
 
-    out = compare_assessments(old, new)
+    try:
+        out = compare_assessments(old, new)
+    except DiffInputError as exc:
+        console.print(f"[red]Unable to diff assessments:[/red] {exc}")
+        raise typer.Exit(code=1) from None
 
     console.print(f"Improved: [green]{len(out['improved'])}[/green]")
     console.print(f"Regressed: [red]{len(out['regressed'])}[/red]")
@@ -395,7 +403,7 @@ def init_assessment(
     force: bool = typer.Option(False, "--force", help="Overwrite an existing assessment file."),
 ) -> None:
     """Create starter assessment.json for live dashboard data."""
-    template = {
+    template: dict[str, object] = {
         "frameworks": {
             "nist_csf": {"statuses": {}},
             "iso27001": {"statuses": {}},

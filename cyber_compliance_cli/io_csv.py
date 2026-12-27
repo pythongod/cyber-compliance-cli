@@ -7,11 +7,25 @@ from typing import Any, Dict, List
 
 from .assessment_schema import ALLOWED_FRAMEWORKS, ALLOWED_STATUS
 from .mcp_client import SUPPORTED_FRAMEWORKS, load_assessment, save_assessment
-from .safe_io import atomic_write_text, csv_neutralize
+from .safe_io import atomic_write_text, csv_neutralize, csv_unescape
 
 
 class CsvImportError(ValueError):
     """Raised when CSV import input is invalid."""
+
+
+def _normalize_header(name: Any) -> str:
+    return str(name or "").replace("\ufeff", "").strip().lower()
+
+
+def _normalized_row(row: Dict[Any, Any]) -> Dict[str, str]:
+    normalized: Dict[str, str] = {}
+    for key, value in row.items():
+        header = _normalize_header(key)
+        if not header:
+            continue
+        normalized[header] = "" if value is None else str(value)
+    return normalized
 
 
 def export_assessment_csv(assessment_file: str, output_csv: str) -> Path:
@@ -50,21 +64,15 @@ def import_assessment_csv(input_csv: str, assessment_file: str) -> Dict[str, Any
 
     with path.open("r", newline="", encoding="utf-8") as f:
         reader = csv.DictReader(f)
-        if not reader.fieldnames or not {"framework", "control", "status"}.issubset(
-            {h.strip() for h in reader.fieldnames if h}
-        ):
+        headers = {_normalize_header(h) for h in (reader.fieldnames or []) if h is not None}
+        if not {"framework", "control", "status"}.issubset(headers):
             raise CsvImportError("CSV must include headers: framework, control, status")
 
-        for line_no, row in enumerate(reader, start=2):
-            framework = str(row.get("framework", "")).strip()
-            control = str(row.get("control", "")).strip()
-            status = str(row.get("status", "missing")).strip().lower()
-
-            # Undo spreadsheet neutralization used on export.
-            if framework.startswith("'"):
-                framework = framework[1:]
-            if control.startswith("'"):
-                control = control[1:]
+        for line_no, raw_row in enumerate(reader, start=2):
+            row = _normalized_row(raw_row)
+            framework = csv_unescape(row.get("framework", "").strip())
+            control = csv_unescape(row.get("control", "").strip())
+            status = csv_unescape(row.get("status", "missing").strip()).lower()
 
             if not framework or not control:
                 continue

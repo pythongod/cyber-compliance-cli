@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Tuple
 
 import anyio
 
-from .data.framework_catalog import FRAMEWORK_CATALOG, list_controls
+from .data.framework_catalog import FRAMEWORK_CATALOG, control_label, list_controls
 from .safe_io import atomic_write_text
 
 SUPPORTED_FRAMEWORKS = ["nist_csf", "iso27001", "soc2", "cis_v8"]
@@ -34,6 +34,10 @@ class MCPUnavailableError(RuntimeError):
 
 class AssessmentLoadError(ValueError):
     """Raised when an assessment file exists but cannot be loaded safely."""
+
+
+class InvalidFrameworkError(ValueError):
+    """Raised when a framework name is not supported for scoring/checklists."""
 
 
 def parse_server_command(server_command: str) -> Tuple[str, List[str]]:
@@ -125,11 +129,56 @@ def _local_calculate_risk_score(controls: List[dict]) -> dict:
     }
 
 
+def normalize_framework(framework: str) -> str:
+    return str(framework or "").lower().strip()
+
+
+def require_supported_framework(framework: str) -> str:
+    fw = normalize_framework(framework)
+    if fw not in SUPPORTED_FRAMEWORKS:
+        allowed = ", ".join(SUPPORTED_FRAMEWORKS)
+        raise InvalidFrameworkError(
+            f"{framework}. Use one of: {allowed}."
+        )
+    return fw
+
+
+def _status_lookup_keys(control_name: str) -> List[str]:
+    name = str(control_name).strip()
+    keys = [name]
+    if " " in name:
+        keys.append(name.split(" ", 1)[0])
+    return keys
+
+
+def lookup_control_status(status_map: Any, control_name: str) -> str:
+    """Resolve a control status by full name or control ID."""
+    if not isinstance(status_map, dict) or not status_map:
+        return "missing"
+
+    for key in _status_lookup_keys(control_name):
+        if key in status_map:
+            return str(status_map[key])
+
+    lowered = {str(k).strip().lower(): v for k, v in status_map.items()}
+    for key in _status_lookup_keys(control_name):
+        found = lowered.get(key.lower())
+        if found is not None:
+            return str(found)
+
+    control_id = _status_lookup_keys(control_name)[-1].lower()
+    for raw_key, value in status_map.items():
+        token = str(raw_key).strip().split(" ", 1)[0].lower()
+        if token == control_id:
+            return str(value)
+    return "missing"
+
+
 def _local_generate_checklist(framework: str, org_type: str = "saas") -> dict:
-    fw = framework.lower().strip()
+    fw = require_supported_framework(framework)
     controls = list_controls(fw)
     checklist = [
-        {"control": f"{row['id']} {row['title']}", "status": "not_started"}
+        {"control": control_label(row), "status": "not_started"}
         for row in controls
     ]
     return {"framework": fw, "org_type": org_type, "checklist": checklist}
@@ -294,11 +343,17 @@ def summarize_framework(
     transport: str = "python",
     server_command: str = "cyber-compliance-mcp",
 ) -> Dict[str, Any]:
+    framework = require_supported_framework(framework)
     calculate_risk_score, generate_checklist, recommend_next_actions = _toolset(transport, server_command)
 
     checklist_result = generate_checklist(framework=framework, org_type=org_type)
     checklist = checklist_result["checklist"]
-    framework_assessment = assessment.get("frameworks", {}).get(framework, {})
+    frameworks = assessment.get("frameworks", {}) if isinstance(assessment, dict) else {}
+    if not isinstance(frameworks, dict):
+        frameworks = {}
+    framework_assessment = frameworks.get(framework, {})
+    if not isinstance(framework_assessment, dict):
+        framework_assessment = {}
     status_map = framework_assessment.get("statuses", {})
 
     controls_for_score: List[Dict[str, str]] = []
@@ -307,7 +362,7 @@ def summarize_framework(
 
     for item in checklist:
         control_name = item["control"]
-        status = str(status_map.get(control_name, "missing")).lower()
+        status = lookup_control_status(status_map, control_name).lower().strip()
         if status not in VALID_STATUSES:
             status = "missing"
 
