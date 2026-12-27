@@ -95,7 +95,10 @@ class AssessmentEditorApp(App):
 
     def _render_all(self) -> None:
         fw = self._current_framework()
-        summary = next((x for x in self.data.get("frameworks", []) if x.get("framework") == fw), {})
+        summary: Dict[str, Any] = next(
+            (x for x in self.data.get("frameworks", []) if x.get("framework") == fw),
+            {},
+        )
         self.query_one("#header", Static).update(
             f"[b]Tabs:[/b] {self._framework_tabs()}\n"
             f"[b]Framework:[/b] {fw}    [b]Risk:[/b] {summary.get('risk_level', 'unknown').upper()} ({summary.get('risk_score', '?')}%)    [b]File:[/b] {self.assessment_file}"

@@ -13,10 +13,12 @@ jobs:
         with:
           python-version: '3.11'
       - run: python -m pip install --upgrade pip
-      - run: pip install -e . pytest
+      - run: pip install -e ".[dev]"
       - run: pytest -q
       - name: CLI smoke
         run: |
-          cybersec init-assessment --output /tmp/assessment.json
+          cybersec init-assessment --output /tmp/assessment.json --force
           cybersec validate-assessment --assessment-file /tmp/assessment.json
-          cybersec report --assessment-file /tmp/assessment.json --output /tmp/report.md --format md
+          cybersec report --assessment-file /tmp/assessment.json --output /tmp/nested/report.md --format md
+          cybersec score --framework nist_csf --implemented 1 --partial 1 --missing 1
+          test -f /tmp/nested/report.md

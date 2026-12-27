@@ -5,6 +5,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List
 
+from .safe_io import atomic_write_text
+
 
 def _label(framework: str) -> str:
     return {
@@ -62,7 +64,7 @@ def render_markdown_report(data: Dict[str, Any]) -> str:
 
 def write_markdown_report(path: str | Path, data: Dict[str, Any]) -> Path:
     out = Path(path)
-    out.write_text(render_markdown_report(data), encoding="utf-8")
+    atomic_write_text(out, render_markdown_report(data))
     return out
 
 
@@ -76,6 +78,7 @@ def write_pdf_report(path: str | Path, data: Dict[str, Any]) -> Path:
         raise RuntimeError("PDF export requires optional dependency: reportlab") from exc
 
     out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
     md = render_markdown_report(data)
     doc = SimpleDocTemplate(str(out), pagesize=A4)
     styles = getSampleStyleSheet()

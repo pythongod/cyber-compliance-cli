@@ -17,9 +17,17 @@ dependencies = [
   "anyio>=4.0.0"
 ]
 
+[project.optional-dependencies]
+pdf = ["reportlab>=4.0.0"]
+dev = ["pytest>=7.0.0"]
+
 [project.scripts]
 cybersec = "cyber_compliance_cli.main:app"
 
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["cyber_compliance_cli*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
